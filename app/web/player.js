@@ -114,6 +114,7 @@ window.ArcadePlayer = function (backend) {
   function pause(on) { try { if (on && !E().paused) E().togglePlaying(); if (!on && E().paused) E().togglePlaying(); } catch {} }
   async function openQuick() {
     if (!started || menuOpen) return;
+    if (isDS) releaseStylus();
     menuOpen = true; pause(true);
     const slots = [];
     for (let i = 1; i <= 3; i++) { let s = null; try { s = await backend.peekSave('slot' + i); } catch {} slots.push(s); }
@@ -152,7 +153,7 @@ window.ArcadePlayer = function (backend) {
 
   // ---------- DS: swap, stylus mode, virtual stylus ----------
   let top = true;
-  function swapScreens() { top = !top; try { E().changeSettingOption('melonds_screen_layout', top ? 'Top/Bottom' : 'Bottom/Top'); } catch (e) { console.warn(e); } }
+  function swapScreens() { releaseStylus(); top = !top; try { E().changeSettingOption('melonds_screen_layout', top ? 'Top/Bottom' : 'Bottom/Top'); } catch (e) { console.warn(e); } if (stylus.on) placeCursor(); }
   $('swapBtn').onclick = () => { closeQuick(); swapScreens(); };
   $('swap').onclick = swapScreens;
   let pad = true;
@@ -162,10 +163,12 @@ window.ArcadePlayer = function (backend) {
   // tapped (or held to drag) with the right trigger or Space. It sends real pointer events to the game.
   const stylus = { on: false, x: 0.5, y: 0.5, down: false, keys: {} };
   const cursor = $('stylusCursor');
-  // The canvas element fills the window; the DS picture is letterboxed inside it. Find the picture, then its touch half.
+  // The canvas element fills the window; the DS picture (two 256x192 screens stacked) is letterboxed inside it. Find the
+  // picture, then its touch half. The canvas's own pixel size is the window's shape (1024x768 seen 2026-11-28), not the
+  // DS's, so the picture's shape is the fixed 256:384.
   function bottomRect() {
     const cv = E().canvas, r = cv.getBoundingClientRect();
-    const aspect = (cv.width && cv.height) ? cv.width / cv.height : 256 / 384;
+    const aspect = 256 / 384;
     let w = r.width, h = r.height;
     if (w / h > aspect) w = h * aspect; else h = w / aspect;
     const left = r.left + (r.width - w) / 2, topY = r.top + (r.height - h) / 2;
@@ -179,13 +182,30 @@ window.ArcadePlayer = function (backend) {
     c.dispatchEvent(new MouseEvent(type, { clientX: p.x, clientY: p.y, screenX: p.x, screenY: p.y, bubbles: true, cancelable: true, button: 0, buttons: type === 'mouseup' ? 0 : 1 }));
   }
   function press(down) { if (!stylus.on || stylus.down === down) return; stylus.down = down; send(down ? 'mousedown' : 'mouseup'); placeCursor(); }
-  function setStylus(on) {
+  // Lifts a held stylus whatever else is going on (turning it off, the menu, a swap), so a touch is never left down.
+  function releaseStylus() { if (!stylus.down) return; stylus.down = false; stylus.keys.Space = false; send('mouseup'); placeCursor(); }
+  // A player's own choice in the quick menu wins over the controller default, for this game on this device.
+  const STYLUS_PICK = 'arcade.stylus.' + game.id;
+  function setStylus(on, { picked = false, quiet = false } = {}) {
+    if (!on) releaseStylus();
     stylus.on = on; cursor.hidden = !on; $('stylusHint').hidden = !on;
-    if (on) { placeCursor(); toast('Virtual stylus: move it with the right stick or I J K L, tap with the right trigger or Space.', null, null, 6000); } else press(false);
+    if (picked) try { localStorage.setItem(STYLUS_PICK, on ? 'on' : 'off'); } catch {}
+    if (on) { placeCursor(); if (!quiet) toast('Virtual stylus: move it with the right stick or I J K L, tap with the right trigger or Space.', null, null, 6000); }
   }
-  $('stylusBtn').onclick = () => { closeQuick(); setStylus(!stylus.on); };
+  $('stylusBtn').onclick = () => { closeQuick(); setStylus(!stylus.on, { picked: true }); };
+  // With a controller, the touch screen is usable straight away: the stylus turns on when a controller is there at the
+  // start or connects later, unless the player turned it off for this game. Phones keep their own touch.
+  function stylusDefault() {
+    if (isTouch || stylus.on) return;
+    let pick = null; try { pick = localStorage.getItem(STYLUS_PICK); } catch {}
+    if (pick === 'off') return;
+    const pads = navigator.getGamepads ? Array.from(navigator.getGamepads()).filter(Boolean) : [];
+    if (pads.length || pick === 'on') setStylus(true);
+  }
   function setupStylus() {
     let last = performance.now();
+    stylusDefault();
+    window.addEventListener('gamepadconnected', stylusDefault);
     const KEYS = { KeyI: [0, -1], KeyK: [0, 1], KeyJ: [-1, 0], KeyL: [1, 0] };
     document.addEventListener('keydown', e => {
       if (!stylus.on || menuOpen) return;
@@ -199,6 +219,7 @@ window.ArcadePlayer = function (backend) {
     }, true);
     (function tick(now) {
       requestAnimationFrame(tick);
+      if (!stylus.on && !menuOpen) stylusDefault();
       if (!stylus.on || menuOpen) return;
       const dt = Math.min(0.05, (now - last) / 1000); last = now;
       let dx = 0, dy = 0;
